@@ -5,7 +5,23 @@ const emailService = require("../services/email.service")
 const mongoose = require("mongoose")
 
 /**
+ * Concurrent transfers from the same account abort with a transient
+ * write conflict (see the account `version` bump below) — retry a few
+ * times before giving up.
+ */
+const MAX_TRANSFER_ATTEMPTS = 3
+
+function isTransientTransactionError(error) {
+    return Array.isArray(error?.errorLabels) && error.errorLabels.includes("TransientTransactionError")
+}
+
+function isDuplicateKeyError(error) {
+    return error?.code === 11000 || error?.cause?.code === 11000
+}
+
+/**
  * - Create a new transaction
+ * - Amounts are integers in minor units (e.g. paise), never floats
  * THE 10-STEP TRANSFER FLOW:
      * 1. Validate request
      * 2. Validate idempotency key
@@ -32,9 +48,9 @@ async function createTransaction(req, res) {
             })
         }
 
-        if (typeof amount !== "number" || !isFinite(amount) || amount <= 0) {
+        if (!Number.isInteger(amount) || amount <= 0) {
             return res.status(400).json({
-                message: "Amount must be a positive finite number"
+                message: "Amount must be a positive integer in minor units (e.g. paise)"
             })
         }
 
@@ -64,6 +80,15 @@ async function createTransaction(req, res) {
         if (fromUserAccount.user.toString() !== req.user._id.toString()) {
             return res.status(403).json({
                 message: "You can only transfer from your own account"
+            })
+        }
+
+        /**
+         * 1c. Both accounts must use the same currency
+         */
+        if (fromUserAccount.currency !== toUserAccount.currency) {
+            return res.status(400).json({
+                message: `Currency mismatch: cannot transfer ${fromUserAccount.currency} to a ${toUserAccount.currency} account`
             })
         }
 
@@ -113,75 +138,106 @@ async function createTransaction(req, res) {
         }
 
         /**
-         * 4. Start MongoDB session
+         * 4. Start MongoDB session (retried on transient write conflicts)
          */
-        const session = await mongoose.startSession()
-        session.startTransaction()
-
         let transaction;
-        try {
-            /**
-             * 5. Derive sender balance from ledger (inside session to prevent race condition)
-             */
-            const balance = await fromUserAccount.getBalance(session)
+        for (let attempt = 1; ; attempt++) {
+            const session = await mongoose.startSession()
+            session.startTransaction()
 
-            if (balance < amount) {
-                await session.abortTransaction()
+            try {
+                /**
+                 * 4b. Touch the sender account inside the session. Two concurrent
+                 * transfers from the same account both update this document, so
+                 * one of them aborts with a write conflict instead of both
+                 * passing the balance check below.
+                 */
+                await accountModel.findOneAndUpdate(
+                    { _id: fromAccount },
+                    { $inc: { version: 1 } },
+                    { session }
+                )
+
+                /**
+                 * 5. Derive sender balance from ledger (inside session to prevent race condition)
+                 */
+                const balance = await fromUserAccount.getBalance(session)
+
+                if (balance < amount) {
+                    await session.abortTransaction()
+                    session.endSession()
+                    return res.status(400).json({
+                        message: `Insufficient balance. Current balance is ${balance}. Requested amount is ${amount}`
+                    })
+                }
+
+                /**
+                 * 6. Create transaction (PENDING)
+                 */
+                transaction = (await transactionModel.create([ {
+                    fromAccount,
+                    toAccount,
+                    amount,
+                    idempotencyKey,
+                    status: "PENDING"
+                } ], { session }))[ 0 ]
+
+                /**
+                 * 7. Create DEBIT ledger entry
+                 */
+                await ledgerModel.create([ {
+                    account: fromAccount,
+                    amount: amount,
+                    transaction: transaction._id,
+                    type: "DEBIT"
+                } ], { session })
+
+                /**
+                 * 8. Create CREDIT ledger entry
+                 */
+                await ledgerModel.create([ {
+                    account: toAccount,
+                    amount: amount,
+                    transaction: transaction._id,
+                    type: "CREDIT"
+                } ], { session })
+
+                /**
+                 * 9. Mark transaction COMPLETED & commit session
+                 */
+                transaction = await transactionModel.findOneAndUpdate(
+                    { _id: transaction._id },
+                    { status: "COMPLETED" },
+                    { session, new: true }
+                )
+
+                await session.commitTransaction()
                 session.endSession()
+                break
+            } catch (error) {
+                await session.abortTransaction().catch(() => {})
+                session.endSession()
+
+                /**
+                 * A concurrent request with the same idempotency key won the
+                 * race — return its result instead of an error.
+                 */
+                if (isDuplicateKeyError(error)) {
+                    const existingTransaction = await transactionModel.findOne({ idempotencyKey })
+                    return res.status(200).json({
+                        message: "Transaction already processed",
+                        transaction: existingTransaction
+                    })
+                }
+
+                if (isTransientTransactionError(error) && attempt < MAX_TRANSFER_ATTEMPTS) {
+                    continue
+                }
+
                 return res.status(400).json({
-                    message: `Insufficient balance. Current balance is ${balance}. Requested amount is ${amount}`
+                    message: "Transaction failed due to an internal issue, please retry after sometime",
                 })
             }
-
-            /**
-             * 6. Create transaction (PENDING)
-             */
-            transaction = (await transactionModel.create([ {
-                fromAccount,
-                toAccount,
-                amount,
-                idempotencyKey,
-                status: "PENDING"
-            } ], { session }))[ 0 ]
-
-            /**
-             * 7. Create DEBIT ledger entry
-             */
-            await ledgerModel.create([ {
-                account: fromAccount,
-                amount: amount,
-                transaction: transaction._id,
-                type: "DEBIT"
-            } ], { session })
-
-            /**
-             * 8. Create CREDIT ledger entry
-             */
-            await ledgerModel.create([ {
-                account: toAccount,
-                amount: amount,
-                transaction: transaction._id,
-                type: "CREDIT"
-            } ], { session })
-
-            /**
-             * 9. Mark transaction COMPLETED & commit session
-             */
-            await transactionModel.findOneAndUpdate(
-                { _id: transaction._id },
-                { status: "COMPLETED" },
-                { session }
-            )
-
-            await session.commitTransaction()
-            session.endSession()
-        } catch (error) {
-            await session.abortTransaction()
-            session.endSession()
-
-            return res.status(400).json({
-                message: "Transaction failed due to an internal issue, please retry after sometime",
-            })
         }
 
         /**
@@ -210,6 +266,23 @@ async function createInitialFundsTransaction(req, res) {
             })
         }
 
+        if (!Number.isInteger(amount) || amount <= 0) {
+            return res.status(400).json({
+                message: "Amount must be a positive integer in minor units (e.g. paise)"
+            })
+        }
+
+        const isTransactionAlreadyExists = await transactionModel.findOne({
+            idempotencyKey: idempotencyKey
+        })
+
+        if (isTransactionAlreadyExists) {
+            return res.status(200).json({
+                message: "Transaction already processed",
+                transaction: isTransactionAlreadyExists
+            })
+        }
+
         const toUserAccount = await accountModel.findOne({
             _id: toAccount,
         })
@@ -230,11 +303,17 @@ async function createInitialFundsTransaction(req, res) {
             })
         }
 
+        if (fromUserAccount.currency !== toUserAccount.currency) {
+            return res.status(400).json({
+                message: `Currency mismatch: cannot transfer ${fromUserAccount.currency} to a ${toUserAccount.currency} account`
+            })
+        }
+
         const session = await mongoose.startSession()
         session.startTransaction()
 
         try {
-            const transaction = (await transactionModel.create([ {
+            let transaction = (await transactionModel.create([ {
                 fromAccount: fromUserAccount._id,
                 toAccount,
                 amount,
@@ -256,10 +335,10 @@ async function createInitialFundsTransaction(req, res) {
                 type: "CREDIT"
             } ], { session })
 
-            await transactionModel.findOneAndUpdate(
+            transaction = await transactionModel.findOneAndUpdate(
                 { _id: transaction._id },
                 { status: "COMPLETED" },
-                { session }
+                { session, new: true }
             )
 
             await session.commitTransaction()
@@ -270,8 +349,16 @@ async function createInitialFundsTransaction(req, res) {
                 transaction: transaction
             })
         } catch (error) {
-            await session.abortTransaction()
+            await session.abortTransaction().catch(() => {})
             session.endSession()
+
+            if (isDuplicateKeyError(error)) {
+                const existingTransaction = await transactionModel.findOne({ idempotencyKey })
+                return res.status(200).json({
+                    message: "Transaction already processed",
+                    transaction: existingTransaction
+                })
+            }
 
             return res.status(400).json({
                 message: "Initial funds transaction failed, please retry"
@@ -288,4 +375,3 @@ module.exports = {
     createTransaction,
     createInitialFundsTransaction
 }
-

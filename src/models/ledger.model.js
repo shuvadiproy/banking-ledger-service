@@ -12,6 +12,11 @@ const ledgerSchema = new mongoose.Schema({
     amount: {
         type: Number,
         required: [ true, "Amount is required for creating a ledger entry" ],
+        min: [ 1, "Ledger amount must be at least 1 minor unit" ],
+        validate: {
+            validator: Number.isInteger,
+            message: "Ledger amount must be an integer (amounts are stored in minor units, e.g. paise)"
+        },
         immutable: true
     },
     transaction: {

@@ -25,7 +25,11 @@ const transactionSchema = new mongoose.Schema({
     amount: {
         type: Number,
         required: [ true, "Amount is required for creating a transaction" ],
-        min: [ 0.01, "Transaction amount must be at least 0.01" ]
+        min: [ 1, "Transaction amount must be at least 1 minor unit" ],
+        validate: {
+            validator: Number.isInteger,
+            message: "Transaction amount must be an integer (amounts are stored in minor units, e.g. paise)"
+        }
     },
     idempotencyKey: {
         type: String,

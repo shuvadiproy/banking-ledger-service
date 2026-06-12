@@ -156,7 +156,7 @@ const swaggerOptions = {
                                     properties: {
                                         fromAccount: { type: "string", description: "Sender's account ID", example: "67d8c3d4e5f6a7b8c9d0e1f2" },
                                         toAccount: { type: "string", description: "Receiver's account ID", example: "67d8d4e5f6a7b8c9d0e1f2a3" },
-                                        amount: { type: "number", description: "Amount to transfer (min 0.01)", example: 2000 },
+                                        amount: { type: "integer", description: "Amount to transfer in minor units, e.g. paise (min 1)", example: 2000 },
                                         idempotencyKey: { type: "string", description: "Unique key to prevent duplicate transactions (use UUID)", example: "txn-001-unique" }
                                     }
                                 }
@@ -187,7 +187,7 @@ const swaggerOptions = {
                                     required: ["toAccount", "amount", "idempotencyKey"],
                                     properties: {
                                         toAccount: { type: "string", description: "Account to fund", example: "67d8c3d4e5f6a7b8c9d0e1f2" },
-                                        amount: { type: "number", description: "Amount to add", example: 10000 },
+                                        amount: { type: "integer", description: "Amount to add in minor units, e.g. paise (min 1)", example: 10000 },
                                         idempotencyKey: { type: "string", description: "Unique key", example: "init-fund-001" }
                                     }
                                 }

@@ -117,7 +117,7 @@ async function userLogoutController(req, res) {
             token: token
         })
 
-        res.clearCookie("token")
+        res.clearCookie("token", COOKIE_OPTIONS)
 
         res.status(200).json({
             message: "User logged out successfully"

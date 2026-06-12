@@ -20,6 +20,14 @@ const accountSchema = new mongoose.Schema({
         type: String,
         required: [ true, "Currency is required for creating an account" ],
         default: "INR"
+    },
+    // Incremented inside every transfer session so concurrent transfers from
+    // the same account trigger a MongoDB write conflict instead of both
+    // passing the balance check (snapshot isolation does not catch
+    // insert-only races on the ledger collection).
+    version: {
+        type: Number,
+        default: 0
     }
 }, {
     timestamps: true

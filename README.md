@@ -1,5 +1,7 @@
 # 🏦 Banking Ledger Service
 
+[![CI](https://github.com/shuvadiproy/banking-ledger-service/actions/workflows/ci.yml/badge.svg)](https://github.com/shuvadiproy/banking-ledger-service/actions/workflows/ci.yml)
+
 A production-grade **Banking REST API** built with **Node.js**, **Express**, and **MongoDB** — featuring **double-entry bookkeeping**, **ACID transactions**, **JWT authentication**, and **Swagger API documentation**.
 
 > Built to demonstrate real-world financial system design, not just CRUD.
@@ -12,12 +14,15 @@ A production-grade **Banking REST API** built with **Node.js**, **Express**, and
 |---|---|
 | **Double-Entry Bookkeeping** | Every transaction creates both a DEBIT and CREDIT ledger entry — balances are *derived*, never stored |
 | **ACID Transactions** | MongoDB sessions guarantee atomicity — all-or-nothing transfers with automatic rollback |
-| **Idempotency** | Unique idempotency keys prevent duplicate transactions, even on network retries |
+| **Integer Money** | Amounts are integers in minor units (paise) — no floating-point rounding errors, enforced at the schema level |
+| **Concurrency-Safe** | Concurrent transfers from the same account trigger a write conflict and retry — overdrafts are impossible even under race conditions |
+| **Idempotency** | Unique idempotency keys prevent duplicate transactions, even on network retries — enforced by a unique index, safe under concurrent requests |
 | **Immutable Ledger** | Ledger entries cannot be modified or deleted — enforced at the database layer via Mongoose pre-hooks |
 | **JWT Auth** | Token-based authentication with HTTP-only cookies and token blacklisting on logout |
 | **System User** | Privileged role for injecting initial funds via a separate secured endpoint |
 | **Swagger Docs** | Interactive API documentation at `/api-docs` |
 | **Email Notifications** | Async email alerts for registration and transfers via Gmail OAuth2 |
+| **Integration Tests** | Jest + Supertest against an in-memory MongoDB replica set — covers transfers, idempotency, concurrency races, and ledger immutability |
 
 ---
 
@@ -58,10 +63,10 @@ banking-ledger-service/
 ```
 User sends POST /api/transactions with fromAccount, toAccount, amount, idempotencyKey
   │
-  ├─ 1. Validate request body + amount + ownership
+  ├─ 1. Validate request body + amount (integer minor units) + ownership + currency match
   ├─ 2. Check idempotency key (prevent duplicates)
   ├─ 3. Verify both accounts are ACTIVE
-  ├─ 4. Start MongoDB ACID session
+  ├─ 4. Start MongoDB ACID session + touch sender account (forces write conflict between concurrent transfers)
   ├─ 5. Derive sender balance from ledger (inside session — prevents race conditions)
   ├─ 6. Create transaction record (status: PENDING)
   ├─ 7. Create DEBIT ledger entry (sender)
@@ -71,6 +76,8 @@ User sends POST /api/transactions with fromAccount, toAccount, amount, idempoten
 ```
 
 > If any step (6–9) fails, the session is **rolled back** automatically — no partial writes.
+> Transient write conflicts (two concurrent transfers from one account) are retried up to 3 times;
+> a duplicate idempotency key racing in another request returns that transaction's result instead of an error.
 
 ---
 
@@ -100,6 +107,12 @@ In financial systems, you never edit or delete a record — you create a *revers
 
 ### Why Derived Balances?
 Storing a balance field creates a single point of failure. If the balance and ledger ever disagree, which is correct? By always computing `SUM(credits) - SUM(debits)` from the ledger, the balance is always consistent by definition.
+
+### Why Integer Minor Units?
+Floating-point math cannot represent most decimal fractions exactly (`0.1 + 0.2 !== 0.3`), which is unacceptable in a ledger. All amounts are integers in the currency's minor unit (paise for INR), so arithmetic is always exact. Schema validators reject non-integer amounts at the database layer.
+
+### Why Touch the Sender Account Inside the Transaction?
+MongoDB transactions use snapshot isolation, not serializability. Two concurrent transfers from the same account would each read a sufficient balance and each insert ledger entries — inserts into different documents never conflict, so both would commit and overdraw the account. Incrementing a `version` field on the sender account inside the session makes the two transactions write to the *same* document, forcing one to abort with a write conflict. The aborted one retries and then correctly sees the insufficient balance.
 
 ---
 
@@ -150,6 +163,14 @@ npm start
 
 Then open **http://localhost:3000** → redirects to Swagger UI.
 
+### Test
+
+```bash
+npm test
+```
+
+Runs the Jest integration suite against an **in-memory MongoDB replica set** (no Atlas or local MongoDB needed). Covers auth, token blacklisting, transfers, idempotency (including concurrent requests with the same key), concurrent-transfer overdraft protection, currency mismatches, ledger immutability, and the debits-equal-credits invariant.
+
 ---
 
 ## 📡 API Endpoints
@@ -175,6 +196,7 @@ Then open **http://localhost:3000** → redirects to Swagger UI.
 | POST | `/api/transactions/system/initial-funds` | Add initial funds (system user only) | ✅ 🔒 |
 
 > Full interactive docs available at `/api-docs`
+> All amounts are **integers in minor units** (e.g. `2000` = ₹20.00).
 
 ---
 
@@ -187,6 +209,7 @@ Then open **http://localhost:3000** → redirects to Swagger UI.
 - **Docs:** Swagger (OpenAPI 3.0)
 - **Email:** Nodemailer + Gmail OAuth2
 - **Security:** Helmet, CORS
+- **Testing:** Jest, Supertest, mongodb-memory-server
 
 ---
 
